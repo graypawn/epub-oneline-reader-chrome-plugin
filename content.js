@@ -1,62 +1,28 @@
-let epubLines = [];
-let currentIndex = -1;
-let currentFileName = "";
+let reader = { active: false, book: null };
+let readerBar;
+let loadedBook;
+let loadingBookId;
 let isVisible = false;
 let isTextHidden = false;
-let chapterMarkers = [];
+let isOpeningFile = false;
+let legacyLoadAttempted = false;
+let isLoadingLegacyBook = false;
+let displayError = "";
 let autoHideTimer = null;
+let readerRevision = 0;
 
 const STEALTH_URL = "https://developer.mozilla.org/ko/docs/Web/JavaScript/Reference/Global_Objects/Array/slice";
-const STORAGE_KEY_STATE = "__epub_reader_state__";
-const STORAGE_KEY_EPUB  = "__epub_reader_file__";
-const STORAGE_KEY_NAV   = "__epub_reader_navigating__";
+const STORAGE_KEY_READER = "__epub_reader_shared__";
+const STORAGE_KEY_BOOK = "__epub_reader_book__";
+const LEGACY_EPUB_KEY = "__epub_reader_file__";
 const BLOCK_LINE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote';
 const AUTO_HIDE_DELAY_MS = 8000;
 
-// ── 페이지 이동 전 상태 저장 ──────────────────────────────────────
-window.addEventListener('beforeunload', () => {
-  if (!isVisible && epubLines.length === 0) return;
-  _saveDirty = true;
-  flushSave();
-});
-
-// 화면 이동 시작을 background에 알림 (탭 닫기와 구분용)
-window.addEventListener('pagehide', (e) => {
-  if (!isVisible && epubLines.length === 0) return;
-  console.log('[EPUB] pagehide persisted:', e.persisted);
-  chrome.runtime.sendMessage({ action: 'setNavigating', tabId: null });
-});
-
-// ── 메시지 수신 (툴바 버튼 클릭) ─────────────────────────────────
-chrome.runtime.onMessage.addListener((request) => {
-  if (request.action === "toggleReader") {
-    const bar = document.getElementById('stealth-epub-reader-bar');
-    if (bar) {
-      isVisible = !isVisible;
-      bar.style.display = isVisible ? 'flex' : 'none';
-      if (isVisible) {
-        scheduleAutoHide();
-      } else {
-        clearAutoHideTimer();
-      }
-      saveFullState();
-    } else {
-      createReaderBar();
-      isVisible = true;
-      scheduleAutoHide();
-      // 바를 새로 만든 직후 저장된 상태 복원 시도
-      restoreFullState();
-    }
-  }
-});
-
-// ── 키보드 단축키 ──────────────────────────────────────────────────
 window.addEventListener('keydown', (e) => {
-  const bar = document.getElementById('stealth-epub-reader-bar');
-  if (!bar || !isVisible) return;
+  if (!isVisible) return;
 
-  // 숨김 상태가 아닐 때는 좌우 화살표의 기본 스크롤 동작을 항상 차단
-  if (!isTextHidden && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+  const isArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+  if (!isTextHidden && isArrow) {
     e.preventDefault();
     e.stopPropagation();
   }
@@ -64,46 +30,23 @@ window.addEventListener('keydown', (e) => {
   if (e.code === "Numpad0") {
     isTextHidden = !isTextHidden;
     updateDisplay();
-    if (isTextHidden) {
-      clearAutoHideTimer();
-    } else {
-      scheduleAutoHide();
-    }
-    saveFullState();
+    scheduleAutoHide();
     return;
   }
 
-  if (epubLines.length === 0) return;
-  if (isTextHidden) return; // 숨김 ON 상태에서는 페이지 넘김 잠금
+  if (!isArrow || !canMoveReader()) return;
 
-  // 챕터 셀렉트 포커스 시: 좌우는 페이지 넘김으로 가로채고, 상하는 기본 동작(챕터 변경) 유지
-  const isChapterSelectFocused = e.target === document.getElementById('epub-chapter-select');
-  if (isChapterSelectFocused && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-    e.preventDefault();
-    e.stopPropagation();
-    e.target.blur(); // 좌우 화살표 사용 시 포커스 해제
-  } else if (!isChapterSelectFocused) {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+  if (!readerBar.querySelector('#epub-chapter-menu').hidden) return;
+
+  if (e.target === readerBar.querySelector('#epub-chapter-toggle')) {
+    e.target.blur();
+  } else if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) {
+    return;
   }
 
-  if (e.key === "ArrowRight") {
-    if (currentIndex < epubLines.length - 1) {
-      currentIndex++;
-      updateDisplay();
-      scheduleAutoHide();
-      saveProgress();
-    }
-  } else if (e.key === "ArrowLeft") {
-    if (currentIndex > 0) {
-      currentIndex--;
-      updateDisplay();
-      scheduleAutoHide();
-      saveProgress();
-    }
-  }
+  moveReader({ direction: e.key === "ArrowRight" ? 1 : -1 });
 });
 
-// ── 유틸 ───────────────────────────────────────────────────────────
 const LINE_SPLIT_LENGTH = 75;
 
 function splitLongLine(line, maxLength = LINE_SPLIT_LENGTH) {
@@ -180,80 +123,147 @@ function clearAutoHideTimer() {
 
 function scheduleAutoHide() {
   clearAutoHideTimer();
-  if (!isVisible || isTextHidden) return;
+  if (!isVisible || isTextHidden || document.hidden) return;
 
   autoHideTimer = setTimeout(() => {
     autoHideTimer = null;
-    if (!isVisible || isTextHidden) return;
+    if (!isVisible || isTextHidden || document.hidden) return;
     isTextHidden = true;
     updateDisplay();
-    saveFullState();
   }, AUTO_HIDE_DELAY_MS);
 }
 
-// ArrayBuffer ↔ base64 변환 (EPUB 바이너리 저장용)
-function bufferToBase64(buffer) {
-  let binary = '';
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
+function closeChapterMenu(restoreFocus = false) {
+  const menu = readerBar?.querySelector('#epub-chapter-menu');
+  if (!menu || menu.hidden) return;
+  const toggle = readerBar.querySelector('#epub-chapter-toggle');
+  menu.style.setProperty('display', 'none', 'important');
+  menu.hidden = true;
+  toggle.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) toggle.focus();
 }
 
-function base64ToBuffer(base64) {
-  const binary = atob(base64);
-  const buffer = new ArrayBuffer(binary.length);
-  const view = new Uint8Array(buffer);
-  for (let i = 0; i < binary.length; i++) view[i] = binary.charCodeAt(i);
-  return buffer;
-}
+function createChapterControl() {
+  const control = document.createElement('div');
+  control.style.cssText = 'position: relative !important; width: 60px !important; height: 100% !important; flex: 0 0 60px !important; margin-left: 5px !important;';
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.id = 'epub-chapter-toggle';
+  toggle.textContent = 'ID ▾';
+  toggle.setAttribute('aria-label', '챕터 목차');
+  toggle.setAttribute('aria-controls', 'epub-chapter-menu');
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.style.cssText = 'border: 0 !important; background: transparent !important; color: #666 !important; font: 11px monospace !important; width: 100% !important; height: 100% !important; padding: 0 !important; cursor: pointer !important;';
 
-// ── 상태 전체 저장 ─────────────────────────────────────────────────
-function saveFullState() {
-  // epubLines는 크기가 크므로 저장하지 않음 — 복원 시 바이너리 재파싱으로 처리
-  const state = {
-    isVisible,
-    isTextHidden,
-    currentFileName,
-    currentIndex,
-    chapterMarkers,
-  };
-  chrome.storage.local.set({ [STORAGE_KEY_STATE]: state });
-}
+  const menu = document.createElement('nav');
+  menu.id = 'epub-chapter-menu';
+  menu.hidden = true;
+  menu.setAttribute('aria-label', '챕터 목차');
+  menu.style.cssText = `
+    display: none !important;
+    position: absolute !important;
+    bottom: calc(100% + 5px) !important;
+    left: 0 !important;
+    width: min(280px, calc(100vw - 60px)) !important;
+    max-height: min(320px, calc(100vh - 44px)) !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain !important;
+    padding: 4px !important;
+    box-sizing: border-box !important;
+    border: 1px solid #ddd !important;
+    border-radius: 6px !important;
+    background: #fff !important;
+    box-shadow: 0 4px 16px #0002 !important;
+  `;
 
-// ── 상태 전체 복원 ─────────────────────────────────────────────────
-function restoreFullState() {
-  chrome.storage.local.get([STORAGE_KEY_STATE], (result) => {
-    const state = result[STORAGE_KEY_STATE];
-    if (!state || !state.isVisible) return; // 이전에 열려있지 않았으면 복원 안 함
-
-    currentFileName = state.currentFileName || "";
-    currentIndex    = state.currentIndex ?? -1;
-    isTextHidden    = state.isTextHidden  || false;
-    chapterMarkers  = state.chapterMarkers || [];
-    epubLines       = state.epubLines     || [];
-
-    // 챕터 셀렉트 복원
-    const chapterSelect = document.getElementById('epub-chapter-select');
-    if (chapterSelect) {
-      chapterSelect.innerHTML = '';
-      chapterMarkers.forEach(ch => {
-        const option = document.createElement('option');
-        option.value   = ch.index;
-        option.innerText = ch.title;
-        chapterSelect.appendChild(option);
-      });
+  toggle.onclick = () => {
+    if (menu.hidden) {
+      menu.hidden = false;
+      menu.style.setProperty('display', 'block', 'important');
+      toggle.setAttribute('aria-expanded', 'true');
+      menu.querySelector('[aria-current="true"]')?.focus();
+      scheduleAutoHide();
+    } else {
+      closeChapterMenu();
     }
+  };
 
-    isVisible = true;
-    const bar = document.getElementById('stealth-epub-reader-bar');
-    if (bar) bar.style.display = 'flex';
+  menu.onclick = (event) => {
+    const entry = event.target.closest('button[data-index]');
+    if (!entry) return;
+    closeChapterMenu(true);
+    moveReader({ index: Number(entry.dataset.index) });
+  };
 
-    updateDisplay();
-    scheduleAutoHide();
+  control.addEventListener('keydown', (event) => {
+    if (menu.hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeChapterMenu(true);
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === 'ArrowDown' ? event.target.nextElementSibling : event.target.previousElementSibling;
+      if (event.target === toggle) menu.querySelector('[aria-current="true"]')?.focus();
+      else next?.focus();
+      scheduleAutoHide();
+    }
   });
+
+  document.addEventListener('pointerdown', event => {
+    if (!control.contains(event.target)) closeChapterMenu();
+  }, true);
+  control.addEventListener('focusout', event => {
+    if (!control.contains(event.relatedTarget)) closeChapterMenu();
+  });
+
+  control.append(toggle, menu);
+  return control;
 }
 
-// ── 리더 바 생성 ───────────────────────────────────────────────────
+function createChapterEntry(chapter, position) {
+  const entry = document.createElement('button');
+  entry.type = 'button';
+  entry.dataset.index = chapter.index;
+  entry.style.cssText = `
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr) auto !important;
+    gap: 8px !important;
+    align-items: start !important;
+    width: 100% !important;
+    padding: 7px 8px !important;
+    box-sizing: border-box !important;
+    border: 0 !important;
+    border-radius: 4px !important;
+    background: transparent !important;
+    color: #444 !important;
+    font: 12px/1.4 sans-serif !important;
+    text-align: left !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere !important;
+    cursor: pointer !important;
+  `;
+  const number = document.createElement('span');
+  number.textContent = `ID ${position + 1}`;
+  const title = document.createElement('span');
+  title.textContent = chapter.title === number.textContent ? "" : (chapter.title ?? "");
+  const check = document.createElement('span');
+  check.textContent = '✓';
+  check.setAttribute('aria-hidden', 'true');
+  check.style.visibility = 'hidden';
+  entry.append(number, title, check);
+  return entry;
+}
+
+function showCurrentChapter(entry, isCurrent) {
+  if (!entry) return;
+  if (isCurrent) entry.setAttribute('aria-current', 'true');
+  else entry.removeAttribute('aria-current');
+  entry.style.setProperty('background', isCurrent ? '#eee' : 'transparent', 'important');
+  entry.lastElementChild.style.visibility = isCurrent ? 'visible' : 'hidden';
+}
+
 function createReaderBar() {
   const readerBar = document.createElement('div');
   readerBar.id = 'stealth-epub-reader-bar';
@@ -266,7 +276,6 @@ function createReaderBar() {
     height: 30px !important;
     background-color: #ffffff !important;
     z-index: 9999999 !important;
-    display: flex !important;
     align-items: center !important;
     border-top: 1px solid #ddd !important;
     box-sizing: border-box !important;
@@ -284,18 +293,7 @@ function createReaderBar() {
   uploadLabel.innerText = '+';
   uploadLabel.style.cssText = 'cursor: pointer !important; font-weight: bold !important; padding: 0 15px !important; font-size: 16px !important; color: #888 !important; border-right: 1px solid #eee !important; height: 100% !important; display: flex !important; align-items: center !important; flex-shrink: 0 !important;';
 
-  const chapterSelect = document.createElement('select');
-  chapterSelect.id = 'epub-chapter-select';
-  chapterSelect.style.cssText = 'border: none !important; background: transparent !important; font-size: 11px !important; color: #888 !important; width: 60px !important; margin-left: 5px !important; cursor: pointer !important; outline: none !important; flex-shrink: 0 !important; appearance: none !important; text-align: center !important; font-family: monospace !important;';
-
-  chapterSelect.onchange = (e) => {
-    if (e.target.value !== "") {
-      currentIndex = parseInt(e.target.value);
-      updateDisplay();
-      scheduleAutoHide();
-      saveProgress();
-    }
-  };
+  const chapterControl = createChapterControl();
 
   const textDisplay = document.createElement('div');
   textDisplay.id = 'epub-text-display';
@@ -315,51 +313,90 @@ function createReaderBar() {
     font-size: 12px !important;
     font-family: monospace, sans-serif !important;
   `;
-  textDisplay.innerText = "Ready...";
-
   textDisplay.onclick = (e) => {
-    if (epubLines.length === 0 || isTextHidden) return;
-    const rect   = textDisplay.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    if (clickX > rect.width / 3) {
-      if (currentIndex < epubLines.length - 1) currentIndex++;
-    } else {
-      if (currentIndex > 0) currentIndex--;
-    }
-    updateDisplay();
-    scheduleAutoHide();
-    saveProgress();
+    const rect = textDisplay.getBoundingClientRect();
+    const direction = e.clientX - rect.left > rect.width / 3 ? 1 : -1;
+    moveReader({ direction });
   };
 
-  readerBar.append(fileInput, uploadLabel, chapterSelect, textDisplay);
+  readerBar.append(fileInput, uploadLabel, chapterControl, textDisplay);
   document.body.appendChild(readerBar);
 
-  // ── 파일 선택 시 EPUB 파싱 + 바이너리 저장 ──────────────────────
-  fileInput.onchange = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
+  fileInput.onchange = async () => {
+    const file = fileInput.files[0];
+    if (!file || isOpeningFile) return;
 
-    currentFileName = file.name;
-    textDisplay.innerText = "Loading...";
-    chapterMarkers = [];
-    chapterSelect.innerHTML = '';
+    isOpeningFile = true;
+    fileInput.disabled = true;
+    displayError = "";
+    refreshReader();
 
     try {
-      const arrayBuffer = await file.arrayBuffer();
-
-      // EPUB 바이너리를 base64로 변환해 storage에 저장
-      const base64 = bufferToBase64(arrayBuffer);
-      chrome.storage.local.set({ [STORAGE_KEY_EPUB]: { name: file.name, data: base64 } });
-
-      await parseAndLoadEpub(arrayBuffer, chapterSelect, textDisplay);
-    } catch (err) {
-      textDisplay.innerText = "Error: " + err.message;
+      await openBook(file.name, await file.arrayBuffer());
+    } catch (error) {
+      displayError = error.message;
+    } finally {
+      fileInput.value = "";
+      fileInput.disabled = false;
+      isOpeningFile = false;
+      refreshReader();
     }
   };
+
+  return readerBar;
 }
 
-// ── EPUB 파싱 (ArrayBuffer 받아서 처리) ───────────────────────────
-async function parseAndLoadEpub(arrayBuffer, chapterSelectEl, textDisplayEl) {
+function resolveArchivePath(reference, sourcePath) {
+  if (!reference) return null;
+  try {
+    const origin = 'https://epub.invalid';
+    const base = sourcePath.split('/').map(encodeURIComponent).join('/');
+    const url = new URL(reference, origin + '/' + base);
+    return url.origin === origin ? decodeURIComponent(url.pathname.slice(1)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readChapterTitles(zip, opfPath, manifestItems, spine) {
+  const titles = new Map();
+  const nav = manifestItems.find(item => item.getAttribute('properties')?.split(/\s+/).includes('nav'));
+  const ncx = manifestItems.find(item => item.getAttribute('id') === spine.getAttribute('toc')) ??
+    manifestItems.find(item => item.getAttribute('media-type') === 'application/x-dtbncx+xml');
+
+  function addTitle(reference, title, sourcePath) {
+    const path = resolveArchivePath(reference, sourcePath);
+    const label = normalizeLine(title ?? "");
+    if (path && label && !titles.has(path)) titles.set(path, label);
+  }
+
+  const navPath = resolveArchivePath(nav?.getAttribute('href'), opfPath);
+  const navFile = navPath && zip.file(navPath);
+  if (navFile) {
+    const doc = new DOMParser().parseFromString(await navFile.async('string'), 'application/xhtml+xml');
+    const toc = Array.from(doc.querySelectorAll('nav')).find(node =>
+      node.getAttributeNS('http://www.idpf.org/2007/ops', 'type')?.split(/\s+/).includes('toc')
+    );
+    for (const link of toc?.querySelectorAll('a[href]') ?? []) {
+      const title = normalizeLine(link.textContent) || link.getAttribute('title') || link.querySelector('img[alt]')?.getAttribute('alt');
+      addTitle(link.getAttribute('href'), title, navPath);
+    }
+  }
+
+  const ncxPath = resolveArchivePath(ncx?.getAttribute('href'), opfPath);
+  const ncxFile = ncxPath && zip.file(ncxPath);
+  if (ncxFile) {
+    const doc = new DOMParser().parseFromString(await ncxFile.async('string'), 'text/xml');
+    for (const point of doc.querySelectorAll('navMap navPoint')) {
+      addTitle(point.querySelector(':scope > content')?.getAttribute('src'),
+        point.querySelector(':scope > navLabel > text')?.textContent, ncxPath);
+    }
+  }
+
+  return titles;
+}
+
+async function parseEpub(arrayBuffer) {
   const zip = await JSZip.loadAsync(arrayBuffer);
   const containerText = await zip.file("META-INF/container.xml").async("string");
   const containerDoc  = new DOMParser().parseFromString(containerText, "text/xml");
@@ -369,24 +406,20 @@ async function parseAndLoadEpub(arrayBuffer, chapterSelectEl, textDisplayEl) {
   const opfText = await zip.file(opfPath).async("string");
   const opfDoc  = new DOMParser().parseFromString(opfText, "text/xml");
 
-  const manifestItems = {};
-  opfDoc.querySelectorAll("manifest > item").forEach(item => {
-    manifestItems[item.getAttribute("id")] = item.getAttribute("href");
-  });
+  const manifestItems = Array.from(opfDoc.querySelectorAll("manifest > item"));
+  const manifestHrefs = new Map(manifestItems.map(item => [item.getAttribute("id"), item.getAttribute("href")]));
+  const spine = opfDoc.querySelector("spine");
+  const spineIds = Array.from(spine.querySelectorAll("itemref"), ref => ref.getAttribute("idref"));
+  const titles = await readChapterTitles(zip, opfPath, manifestItems, spine);
 
-  const spineIds = Array.from(opfDoc.querySelectorAll("spine > itemref"))
-                        .map(ref => ref.getAttribute("idref"));
-
-  let tempLines = [];
-  let actualChapterCount = 1;
-  chapterMarkers = [];
-  if (chapterSelectEl) chapterSelectEl.innerHTML = '';
+  const lines = [];
+  const chapters = [];
 
   for (let i = 0; i < spineIds.length; i++) {
     const id       = spineIds[i];
-    const href     = manifestItems[id];
-    const filePath = baseDir + href;
-    const fileData = zip.file(filePath);
+    const href     = manifestHrefs.get(id);
+    const filePath = resolveArchivePath(href, opfPath);
+    const fileData = zip.file(baseDir + href) ?? (filePath && zip.file(filePath));
     if (!fileData) continue;
 
     const htmlContent = await fileData.async("string");
@@ -394,130 +427,192 @@ async function parseAndLoadEpub(arrayBuffer, chapterSelectEl, textDisplayEl) {
 
     const originalLines = extractOriginalLines(doc);
 
-    if (originalLines.length > 0) {
-      const chTitle = `ID ${actualChapterCount}`;
-      chapterMarkers.push({ title: chTitle, index: tempLines.length });
-
-      if (chapterSelectEl) {
-        const option     = document.createElement('option');
-        option.value     = tempLines.length;
-        option.innerText = chTitle;
-        chapterSelectEl.appendChild(option);
-      }
-
-      originalLines.forEach(line => {
-        if (line.length > LINE_SPLIT_LENGTH) {
-          tempLines = tempLines.concat(splitLongLine(line, LINE_SPLIT_LENGTH));
-        } else {
-          tempLines.push(line);
-        }
-      });
-
-      actualChapterCount++;
+    if (originalLines.length === 0) continue;
+    chapters.push({ title: titles.get(filePath) ?? "", index: lines.length });
+    for (const line of originalLines) {
+      for (const chunk of splitLongLine(line, LINE_SPLIT_LENGTH)) lines.push(chunk);
     }
   }
 
-  epubLines     = tempLines;
-  currentIndex  = -1;
-
-  if (textDisplayEl) textDisplayEl.innerText = currentFileName;
-
-  // 항상 이어보기
-  chrome.storage.local.get([currentFileName], (result) => {
-    if (result[currentFileName] !== undefined) {
-      currentIndex = result[currentFileName];
-      updateDisplay();
-      scheduleAutoHide();
-    }
-  });
-
-  // 파싱 완료 후 전체 상태 저장
-  saveFullState();
+  if (lines.length === 0) throw new Error("EPUB에서 읽을 텍스트를 찾지 못했습니다.");
+  return { lines, chapters };
 }
 
-// ── 디스플레이 갱신 ────────────────────────────────────────────────
+async function sendReaderRequest(request) {
+  const response = await chrome.runtime.sendMessage(request);
+  if (!response?.ok) throw new Error(response?.error ?? "리더 상태를 저장하지 못했습니다.");
+}
+
+async function openBook(name, buffer, fromLegacyCache = false) {
+  const book = await parseEpub(buffer);
+  await sendReaderRequest({ action: "openBook", book: { name, ...book }, fromLegacyCache });
+}
+
+function canMoveReader() {
+  return isVisible && !isTextHidden && !isOpeningFile &&
+    loadedBook && loadedBook.id === reader.book?.id;
+}
+
+function moveReader(target) {
+  if (!canMoveReader()) return;
+  scheduleAutoHide();
+  if (displayError) {
+    displayError = "";
+    updateDisplay();
+  }
+  sendReaderRequest({ action: "moveReader", bookId: loadedBook.id, ...target }).catch(error => {
+    displayError = error.message;
+    updateDisplay();
+  });
+}
+
 function updateDisplay() {
-  const display       = document.getElementById('epub-text-display');
-  const chapterSelect = document.getElementById('epub-chapter-select');
+  if (!readerBar) return;
+  const display = readerBar.querySelector('#epub-text-display');
+  const chapterToggle = readerBar.querySelector('#epub-chapter-toggle');
+  const book = reader.book;
+  const isBookReady = book && loadedBook?.id === book.id;
 
-  if (display) {
-    if (isTextHidden) {
-      display.innerText = STEALTH_URL;
-    } else if (epubLines[currentIndex]) {
-      display.innerText = epubLines[currentIndex];
-    } else if (currentIndex === -1 && currentFileName) {
-      display.innerText = currentFileName;
-    }
+  chapterToggle.disabled = !isBookReady || isOpeningFile || isTextHidden;
+  if (chapterToggle.disabled) closeChapterMenu();
+  if (isTextHidden) {
+    display.innerText = STEALTH_URL;
+  } else if (isOpeningFile || (isLoadingLegacyBook && !book)) {
+    display.innerText = "Loading...";
+  } else if (displayError) {
+    display.innerText = "Error: " + displayError;
+  } else if (isBookReady) {
+    display.innerText = loadedBook.lines[book.index] ?? book.name;
+  } else {
+    display.innerText = book ? "Loading..." : "Ready...";
+  }
 
-    if (chapterSelect && chapterMarkers.length > 0 && currentIndex >= 0) {
-      let currentChIndex = 0;
-      for (let i = 0; i < chapterMarkers.length; i++) {
-        if (currentIndex >= chapterMarkers[i].index) {
-          currentChIndex = chapterMarkers[i].index;
-        } else {
-          break;
-        }
-      }
-      chapterSelect.value = currentChIndex;
+  if (isBookReady) {
+    const position = Math.max(0, loadedBook.chapters.findLastIndex(marker => marker.index <= book.index));
+    const menu = readerBar.querySelector('#epub-chapter-menu');
+    const previous = menu.querySelector('[aria-current="true"]');
+    const current = menu.children[position];
+    chapterToggle.textContent = `ID ${position + 1} ▾`;
+    chapterToggle.setAttribute('aria-label', `ID ${position + 1}, 챕터 목차`);
+    if (previous !== current) {
+      showCurrentChapter(previous, false);
+      showCurrentChapter(current, true);
     }
+  } else {
+    chapterToggle.textContent = 'ID ▾';
+    chapterToggle.setAttribute('aria-label', '챕터 목차');
   }
 }
 
-// ── 진행 위치 저장 (파일명 기준) ──────────────────────────────────
-// ── 주기적 저장 ───────────────────────────────────────────────────
-let _saveDirty = false;
+async function loadStoredBook(bookId) {
+  loadingBookId = bookId;
+  try {
+    const result = await chrome.storage.local.get(STORAGE_KEY_BOOK);
+    if (reader.book?.id !== bookId) return;
 
-function saveProgress() {
-  // 페이지 넘김 시 즉시 저장하지 않고 dirty 플래그만 세움
-  _saveDirty = true;
-}
-
-function flushSave() {
-  if (!_saveDirty) return;
-  _saveDirty = false;
-  if (currentFileName && currentIndex >= 0) {
-    chrome.storage.local.set({ [currentFileName]: currentIndex });
+    const book = result[STORAGE_KEY_BOOK];
+    if (book?.id !== bookId) throw new Error("저장한 작품을 불러오지 못했습니다.");
+    loadedBook = book;
+    displayError = "";
+    const menu = readerBar.querySelector('#epub-chapter-menu');
+    menu.replaceChildren(...book.chapters.map(createChapterEntry));
+  } catch (error) {
+    if (reader.book?.id === bookId) displayError = error.message;
+  } finally {
+    if (loadingBookId === bookId) loadingBookId = undefined;
+    updateDisplay();
   }
-  saveFullState();
 }
 
-// 2초마다 변경사항 저장
-setInterval(flushSave, 2000);
-
-// ── 페이지 로드 시 자동 복원 ──────────────────────────────────────
-(function autoRestore() {
-  chrome.storage.local.get([STORAGE_KEY_STATE, STORAGE_KEY_EPUB, STORAGE_KEY_NAV], (result) => {
-    const state    = result[STORAGE_KEY_STATE];
-    const epubFile = result[STORAGE_KEY_EPUB];
-    const isNav    = result[STORAGE_KEY_NAV];
-
-    // 화면 이동 플래그가 없으면 복원하지 않음 (새 탭, 브라우저 재시작 등)
-    if (!isNav || !state || !state.isVisible) return;
-
-    // 플래그 즉시 삭제 (한 번만 복원, 탭 닫기와 구분은 background에서 처리)
-    chrome.storage.local.remove(STORAGE_KEY_NAV);
-
-    // 바 생성
-    createReaderBar();
-
-    // EPUB 바이너리 재파싱으로 복원
-    if (epubFile && epubFile.data) {
-      currentFileName = epubFile.name;
-      isTextHidden    = state.isTextHidden || false;
-      const arrayBuffer     = base64ToBuffer(epubFile.data);
-      const chapterSelectEl = document.getElementById('epub-chapter-select');
-      const textDisplayEl   = document.getElementById('epub-text-display');
-
-      parseAndLoadEpub(arrayBuffer, chapterSelectEl, textDisplayEl).then(() => {
-        if (state.currentIndex !== undefined && state.currentIndex >= 0) {
-          currentIndex = state.currentIndex;
-          updateDisplay();
-        }
-        isVisible = true;
-        const bar = document.getElementById('stealth-epub-reader-bar');
-        if (bar) bar.style.display = 'flex';
-        scheduleAutoHide();
-      });
+async function restoreLegacyBook() {
+  legacyLoadAttempted = true;
+  try {
+    const result = await chrome.storage.local.get(LEGACY_EPUB_KEY);
+    const file = result[LEGACY_EPUB_KEY];
+    if (reader.book || !reader.active) return;
+    if (isOpeningFile) {
+      legacyLoadAttempted = false;
+      return;
     }
-  });
-})();
+    if (!file?.data) return;
+    isLoadingLegacyBook = true;
+    updateDisplay();
+    const buffer = Uint8Array.from(atob(file.data), byte => byte.charCodeAt(0)).buffer;
+    await openBook(file.name, buffer, true);
+  } catch (error) {
+    if (!reader.book) displayError = error.message;
+  } finally {
+    isLoadingLegacyBook = false;
+    updateDisplay();
+  }
+}
+
+function refreshReader() {
+  const wasVisible = isVisible;
+  isVisible = reader.active;
+  if (!isVisible) {
+    readerBar?.style.setProperty('display', 'none', 'important');
+    closeChapterMenu();
+    clearAutoHideTimer();
+    return;
+  }
+
+  readerBar ??= createReaderBar();
+  readerBar.style.setProperty('display', 'flex', 'important');
+  // 새 탭의 본문은 탭을 볼 때 읽고, 활성 상태와 읽는 위치는 항상 받아둔다.
+  if (!document.hidden) {
+    const bookId = reader.book?.id;
+    if (bookId && bookId !== loadedBook?.id && bookId !== loadingBookId) {
+      loadStoredBook(bookId);
+    } else if (!bookId && !legacyLoadAttempted && !isOpeningFile) {
+      restoreLegacyBook();
+    }
+  }
+
+  updateDisplay();
+  if (!wasVisible) scheduleAutoHide();
+}
+
+function applyReaderState(state) {
+  if (reader.book?.id !== state?.book?.id) {
+    loadedBook = undefined;
+    displayError = "";
+    closeChapterMenu();
+    readerBar?.querySelector('#epub-chapter-menu').replaceChildren();
+  }
+  if (!reader.active && state?.active) {
+    isTextHidden = false;
+    displayError = "";
+    legacyLoadAttempted = false;
+  }
+  reader = state ?? { active: false, book: null };
+  refreshReader();
+}
+
+async function readReaderState() {
+  const revision = readerRevision;
+  const result = await chrome.storage.local.get(STORAGE_KEY_READER);
+  if (revision === readerRevision) applyReaderState(result[STORAGE_KEY_READER]);
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes[STORAGE_KEY_READER]) return;
+  readerRevision++;
+  applyReaderState(changes[STORAGE_KEY_READER].newValue);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    closeChapterMenu();
+    clearAutoHideTimer();
+  } else {
+    refreshReader();
+    scheduleAutoHide();
+  }
+});
+
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) readReaderState().catch(console.error);
+});
+
+readReaderState().catch(console.error);
