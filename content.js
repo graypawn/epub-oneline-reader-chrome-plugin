@@ -1,15 +1,21 @@
-let reader = { active: false, book: null };
+let reader = { book: null };
 let readerBar;
+let bodyObserver;
 let loadedBook;
 let loadingBookId;
+let isReaderActive = false;
 let isVisible = false;
-let isTextHidden = false;
+let isTextHidden = true;
 let isOpeningFile = false;
 let legacyLoadAttempted = false;
 let isLoadingLegacyBook = false;
 let displayError = "";
 let autoHideTimer = null;
 let readerRevision = 0;
+let activationRevision = 0;
+let hasReaderState = false;
+let pageLoaded = document.readyState === 'complete';
+let bookIdleCallback = null;
 
 const STEALTH_URL = "https://developer.mozilla.org/ko/docs/Web/JavaScript/Reference/Global_Objects/Array/slice";
 const STORAGE_KEY_READER = "__epub_reader_shared__";
@@ -17,6 +23,7 @@ const STORAGE_KEY_BOOK = "__epub_reader_book__";
 const LEGACY_EPUB_KEY = "__epub_reader_file__";
 const BLOCK_LINE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote';
 const AUTO_HIDE_DELAY_MS = 8000;
+const BOOK_IDLE_TIMEOUT_MS = 1500;
 
 window.addEventListener('keydown', (e) => {
   if (!isVisible) return;
@@ -124,6 +131,7 @@ function clearAutoHideTimer() {
 function scheduleAutoHide() {
   clearAutoHideTimer();
   if (!isVisible || isTextHidden || document.hidden) return;
+  if (!displayError && reader.book && loadedBook?.id !== reader.book.id) return;
 
   autoHideTimer = setTimeout(() => {
     autoHideTimer = null;
@@ -145,7 +153,7 @@ function closeChapterMenu(restoreFocus = false) {
 
 function createChapterControl() {
   const control = document.createElement('div');
-  control.style.cssText = 'position: relative !important; width: 60px !important; height: 100% !important; flex: 0 0 60px !important; margin-left: 5px !important;';
+  control.style.cssText = 'position: relative !important; width: 70px !important; height: 100% !important; flex: 0 0 70px !important; margin-left: 5px !important;';
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.id = 'epub-chapter-toggle';
@@ -178,6 +186,15 @@ function createChapterControl() {
 
   toggle.onclick = () => {
     if (menu.hidden) {
+      if (!canMoveReader()) return;
+      if (!menu.firstElementChild) {
+        const entries = document.createDocumentFragment();
+        for (const [position, chapter] of loadedBook.chapters.entries()) {
+          entries.append(createChapterEntry(chapter, position));
+        }
+        menu.replaceChildren(entries);
+        updateDisplay();
+      }
       menu.hidden = false;
       menu.style.setProperty('display', 'block', 'important');
       toggle.setAttribute('aria-expanded', 'true');
@@ -441,6 +458,7 @@ async function parseEpub(arrayBuffer) {
 async function sendReaderRequest(request) {
   const response = await chrome.runtime.sendMessage(request);
   if (!response?.ok) throw new Error(response?.error ?? "리더 상태를 저장하지 못했습니다.");
+  return response;
 }
 
 async function openBook(name, buffer, fromLegacyCache = false) {
@@ -508,19 +526,18 @@ async function loadStoredBook(bookId) {
   loadingBookId = bookId;
   try {
     const result = await chrome.storage.local.get(STORAGE_KEY_BOOK);
-    if (reader.book?.id !== bookId) return;
+    if (!isReaderActive || reader.book?.id !== bookId) return;
 
     const book = result[STORAGE_KEY_BOOK];
     if (book?.id !== bookId) throw new Error("저장한 작품을 불러오지 못했습니다.");
     loadedBook = book;
     displayError = "";
-    const menu = readerBar.querySelector('#epub-chapter-menu');
-    menu.replaceChildren(...book.chapters.map(createChapterEntry));
   } catch (error) {
     if (reader.book?.id === bookId) displayError = error.message;
   } finally {
     if (loadingBookId === bookId) loadingBookId = undefined;
     updateDisplay();
+    if (reader.book?.id === bookId && !autoHideTimer) scheduleAutoHide();
   }
 }
 
@@ -529,7 +546,7 @@ async function restoreLegacyBook() {
   try {
     const result = await chrome.storage.local.get(LEGACY_EPUB_KEY);
     const file = result[LEGACY_EPUB_KEY];
-    if (reader.book || !reader.active) return;
+    if (reader.book || !isReaderActive) return;
     if (isOpeningFile) {
       legacyLoadAttempted = false;
       return;
@@ -547,46 +564,90 @@ async function restoreLegacyBook() {
   }
 }
 
+function cancelBookLoad() {
+  if (bookIdleCallback === null) return;
+  window.cancelIdleCallback(bookIdleCallback);
+  bookIdleCallback = null;
+}
+
+function canLoadBook() {
+  if (!pageLoaded || !hasReaderState || !isVisible || document.hidden || isOpeningFile) return false;
+  const bookId = reader.book?.id;
+  return bookId
+    ? bookId !== loadedBook?.id && bookId !== loadingBookId
+    : !legacyLoadAttempted && !isLoadingLegacyBook;
+}
+
+function scheduleBookLoad() {
+  if (bookIdleCallback !== null || !canLoadBook()) return;
+  bookIdleCallback = window.requestIdleCallback(() => {
+    bookIdleCallback = null;
+    if (!canLoadBook()) return;
+    if (reader.book) loadStoredBook(reader.book.id);
+    else restoreLegacyBook();
+  }, { timeout: BOOK_IDLE_TIMEOUT_MS });
+}
+
 function refreshReader() {
-  const wasVisible = isVisible;
-  isVisible = reader.active;
-  if (!isVisible) {
+  if (!isReaderActive) {
+    isVisible = false;
+    bodyObserver?.disconnect();
+    bodyObserver = undefined;
+    cancelBookLoad();
     readerBar?.style.setProperty('display', 'none', 'important');
     closeChapterMenu();
     clearAutoHideTimer();
     return;
   }
 
+  if (!document.body) {
+    if (!bodyObserver) {
+      bodyObserver = new MutationObserver(() => {
+        if (document.body) refreshReader();
+      });
+      bodyObserver.observe(document, { childList: true, subtree: true });
+    }
+    return;
+  }
+  bodyObserver?.disconnect();
+  bodyObserver = undefined;
+
+  const wasVisible = isVisible;
+  isVisible = true;
   readerBar ??= createReaderBar();
   readerBar.style.setProperty('display', 'flex', 'important');
-  // 새 탭의 본문은 탭을 볼 때 읽고, 활성 상태와 읽는 위치는 항상 받아둔다.
-  if (!document.hidden) {
-    const bookId = reader.book?.id;
-    if (bookId && bookId !== loadedBook?.id && bookId !== loadingBookId) {
-      loadStoredBook(bookId);
-    } else if (!bookId && !legacyLoadAttempted && !isOpeningFile) {
-      restoreLegacyBook();
-    }
-  }
-
   updateDisplay();
+  scheduleBookLoad();
   if (!wasVisible) scheduleAutoHide();
 }
 
 function applyReaderState(state) {
+  hasReaderState = true;
   if (reader.book?.id !== state?.book?.id) {
+    cancelBookLoad();
     loadedBook = undefined;
     displayError = "";
     closeChapterMenu();
     readerBar?.querySelector('#epub-chapter-menu').replaceChildren();
   }
-  if (!reader.active && state?.active) {
-    isTextHidden = false;
+  reader = state ?? { book: null };
+  refreshReader();
+}
+
+function applyReaderActivation(active, reveal = false) {
+  if (!isReaderActive && active) {
+    isTextHidden = !reveal;
     displayError = "";
     legacyLoadAttempted = false;
   }
-  reader = state ?? { active: false, book: null };
+  isReaderActive = active;
   refreshReader();
+}
+
+async function readReaderActivation() {
+  const revision = activationRevision;
+  const result = await sendReaderRequest({ action: "getReaderActivation" });
+  if (revision === activationRevision) applyReaderActivation(result.active);
 }
 
 async function readReaderState() {
@@ -601,8 +662,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   applyReaderState(changes[STORAGE_KEY_READER].newValue);
 });
 
+chrome.runtime.onMessage.addListener(message => {
+  if (message.action !== "readerActivationChanged") return;
+  activationRevision++;
+  applyReaderActivation(message.active, message.reveal);
+});
+
+window.addEventListener('load', () => {
+  pageLoaded = true;
+  scheduleBookLoad();
+}, { once: true });
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    cancelBookLoad();
     closeChapterMenu();
     clearAutoHideTimer();
   } else {
@@ -611,8 +684,22 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-window.addEventListener('pageshow', (event) => {
-  if (event.persisted) readReaderState().catch(console.error);
+window.addEventListener('pagehide', event => {
+  cancelBookLoad();
+  if (!event.persisted) return;
+  isTextHidden = true;
+  clearAutoHideTimer();
+  updateDisplay();
 });
 
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted) return;
+  isTextHidden = true;
+  clearAutoHideTimer();
+  updateDisplay();
+  readReaderActivation().catch(console.error);
+  readReaderState().catch(console.error);
+});
+
+readReaderActivation().catch(console.error);
 readReaderState().catch(console.error);
