@@ -219,10 +219,48 @@ test('excluded government and mail hosts never start the reader in an active ses
 test('a toolbar click on an excluded host leaves the shared activation unchanged', async () => {
   const page = setup({ url: 'https://reader.example/', enabled: false });
   await page.start();
-  await page.callbacks.toolbar({ id: 2, url: 'https://mail.korea.kr/' });
-  await page.callbacks.pageshow({ persisted: true });
-  await flush();
-  assert.equal(page.display.innerText, undefined);
+  for (const url of ['https://mail.korea.kr/', 'http://reader.example/', 'https://10.0.0.1/', 'https://portal.internal/']) {
+    await page.callbacks.toolbar({ id: 2, url });
+    await page.callbacks.pageshow({ persisted: true });
+    await flush();
+    assert.equal(page.display.innerText, undefined, url);
+  }
+});
+
+test('HTTP never starts the reader, including on public DNS names', async () => {
+  for (const url of ['http://106.0.2.245/sso/ssoProcess.do', 'http://reader.example/']) {
+    const page = setup({ url });
+    await page.start();
+    assert.equal(page.display.innerText, undefined, url);
+    assert.deepEqual(page.reads, [], url);
+  }
+});
+
+test('HTTPS on an IP or a local hostname never starts the reader', async () => {
+  for (const url of [
+    'https://106.0.2.245:8443/sso/',
+    'https://10.0.0.1/',
+    'https://127.1/',
+    'https://[::1]/',
+    'https://[fd00::1]:8443/',
+    'https://localhost/',
+    'https://myapp.localhost/',
+    'https://intranet/',
+    'https://portal.local./',
+    'https://portal.internal/',
+    'https://router.home.arpa/',
+  ]) {
+    const page = setup({ url });
+    await page.start();
+    assert.equal(page.display.innerText, undefined, url);
+    assert.deepEqual(page.reads, [], url);
+  }
+});
+
+test('a local file can still show the reader', async () => {
+  const page = setup({ url: 'file:///tmp/reader.html' });
+  await page.start();
+  assert.match(page.display.innerText, /^https:/);
 });
 
 test('ordinary .kr hosts and URLs that only resemble an exclusion allow the reader', async () => {

@@ -8,7 +8,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["https://*/*", "file:///*"],
       "js": ["reader-site.js", "jszip.min.js", "content.js"],
       "run_at": "document_start"
     }
