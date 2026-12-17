@@ -1,3 +1,5 @@
+importScripts("reader-site.js");
+
 const STORAGE_KEY_READER = "__epub_reader_shared__";
 const STORAGE_KEY_BOOK = "__epub_reader_book__";
 const SESSION_KEY_ACTIVE = "__epub_reader_active__";
@@ -62,6 +64,8 @@ async function moveReader(reader, { bookId, direction, index }) {
 }
 
 function toggleReader(clickedTab) {
+  if (!isReaderAllowedOn(clickedTab.url)) return;
+
   return queueReaderUpdate(async () => {
     const active = !await isReaderActive();
     await chrome.storage.session.set({ [SESSION_KEY_ACTIVE]: active });
@@ -79,7 +83,7 @@ function toggleReader(clickedTab) {
 chrome.action.onClicked.addListener(toggleReader);
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (!sender.tab) return;
+  if (!sender.tab || !isReaderAllowedOn(sender.url)) return;
   if (request.action === "getReaderActivation") {
     isReaderActive()
       .then(active => sendResponse({ ok: true, active }))

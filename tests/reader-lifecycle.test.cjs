@@ -9,7 +9,7 @@ const BOOK = '__epub_reader_book__';
 const source = file => readFileSync(join(__dirname, file), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({ body = {}, hidden = false, enabled = true, readBook } = {}) {
+function setup({ body = {}, hidden = false, enabled = true, readBook, url = 'https://reader.example/' } = {}) {
   const callbacks = {};
   const display = {};
   const toggle = { setAttribute() {} };
@@ -62,31 +62,35 @@ function setup({ body = {}, hidden = false, enabled = true, readBook } = {}) {
       onMessage: on('workerMessage'), onStartup: on('startup'),
     },
   };
-  runInContext(source('../background.js'), createContext({ chrome, console }));
+  const worker = createContext({
+    chrome, console, URL,
+    importScripts(file) { runInContext(source(`../${file}`), worker); },
+  });
+  runInContext(source('../background.js'), worker);
   const pageChrome = {
     storage: chrome.storage,
     runtime: {
       onMessage: on('tabMessage'),
       sendMessage(message) {
         return new Promise(resolve => {
-          const waiting = callbacks.workerMessage(message, { tab: { id: 1 } }, resolve);
+          const waiting = callbacks.workerMessage(message, { tab: { id: 1 }, url }, resolve);
           if (!waiting) resolve();
         });
       },
     },
   };
   const readerBar = () => bar;
-  const code = source('../content.js') + '\ncreateReaderBar = mockReaderBar;';
+  const code = source('../reader-site.js') + '\n' + source('../content.js') + '\ncreateReaderBar = mockReaderBar;';
   return {
     document, reads, display, callbacks, metadata,
     async start() {
       if (enabled) {
         // Start with a toolbar click in another document before this one exists.
         metadata[SHARED].active = false;
-        await callbacks.toolbar({ id: 1 });
+        await callbacks.toolbar({ id: 1, url: 'https://reader.example/' });
       }
       runInContext(code, createContext({
-        chrome: pageChrome, window, document, mockReaderBar: readerBar, console,
+        chrome: pageChrome, window, document, mockReaderBar: readerBar, console, URL, location: new URL(url),
         setTimeout: () => 1, clearTimeout() {},
         MutationObserver: class {
           constructor(callback) { callbacks.bodyChanged = callback; }
@@ -184,7 +188,7 @@ test('toolbar opens reading mode and back-forward restoration returns to the scr
   const page = setup({ enabled: false });
   page.metadata[SHARED].active = false;
   await page.start();
-  await page.callbacks.toolbar({ id: 1 });
+  await page.callbacks.toolbar({ id: 1, url: 'https://reader.example/' });
   assert.equal(page.display.innerText, 'Loading...');
   page.finishPage();
   await page.runIdle();
@@ -193,4 +197,44 @@ test('toolbar opens reading mode and back-forward restoration returns to the scr
   page.callbacks.pageshow({ persisted: true });
   await flush();
   assert.match(page.display.innerText, /^https:/);
+});
+
+test('excluded government and mail hosts never start the reader in an active session', async () => {
+  for (const url of [
+    'https://agency.go.kr/',
+    'https://portal.agency.go.kr:8443/',
+    'https://MAIL.KOREA.KR./',
+    'https://kmmbox.korea.kr/',
+  ]) {
+    const page = setup({ url });
+    await page.start();
+    page.finishPage();
+    await page.runIdle();
+    assert.equal(page.display.innerText, undefined, url);
+    assert.deepEqual(page.reads, [], url);
+    assert.equal(page.callbacks.keydown, undefined, url);
+  }
+});
+
+test('a toolbar click on an excluded host leaves the shared activation unchanged', async () => {
+  const page = setup({ url: 'https://reader.example/', enabled: false });
+  await page.start();
+  await page.callbacks.toolbar({ id: 2, url: 'https://mail.korea.kr/' });
+  await page.callbacks.pageshow({ persisted: true });
+  await flush();
+  assert.equal(page.display.innerText, undefined);
+});
+
+test('ordinary .kr hosts and URLs that only resemble an exclusion allow the reader', async () => {
+  for (const url of [
+    'https://example.kr/',
+    'https://news.example.co.kr/',
+    'https://www.korea.kr/',
+    'https://sub.mail.korea.kr/',
+    'https://agency.go.kr.example.com/archive/mail.korea.kr',
+  ]) {
+    const page = setup({ url });
+    await page.start();
+    assert.match(page.display.innerText, /^https:/, url);
+  }
 });

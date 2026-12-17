@@ -2,14 +2,14 @@
   "manifest_version": 3,
   "name": "한 줄 EPUB 리더",
   "version": "1.3",
-  "permissions": ["storage", "unlimitedStorage"],
+  "permissions": ["storage", "unlimitedStorage", "activeTab"],
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["jszip.min.js", "content.js"],
+      "js": ["reader-site.js", "jszip.min.js", "content.js"],
       "run_at": "document_start"
     }
   ],

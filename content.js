@@ -25,7 +25,7 @@ const BLOCK_LINE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote';
 const AUTO_HIDE_DELAY_MS = 8000;
 const BOOK_IDLE_TIMEOUT_MS = 1500;
 
-window.addEventListener('keydown', (e) => {
+function handleReaderKeydown(e) {
   if (!isVisible) return;
 
   const isArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
@@ -52,7 +52,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   moveReader({ direction: e.key === "ArrowRight" ? 1 : -1 });
-});
+}
 
 const LINE_SPLIT_LENGTH = 75;
 
@@ -656,50 +656,56 @@ async function readReaderState() {
   if (revision === readerRevision) applyReaderState(result[STORAGE_KEY_READER]);
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || !changes[STORAGE_KEY_READER]) return;
-  readerRevision++;
-  applyReaderState(changes[STORAGE_KEY_READER].newValue);
-});
+function startReader() {
+  window.addEventListener('keydown', handleReaderKeydown);
 
-chrome.runtime.onMessage.addListener(message => {
-  if (message.action !== "readerActivationChanged") return;
-  activationRevision++;
-  applyReaderActivation(message.active, message.reveal);
-});
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes[STORAGE_KEY_READER]) return;
+    readerRevision++;
+    applyReaderState(changes[STORAGE_KEY_READER].newValue);
+  });
 
-window.addEventListener('load', () => {
-  pageLoaded = true;
-  scheduleBookLoad();
-}, { once: true });
+  chrome.runtime.onMessage.addListener(message => {
+    if (message.action !== "readerActivationChanged") return;
+    activationRevision++;
+    applyReaderActivation(message.active, message.reveal);
+  });
 
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
+  window.addEventListener('load', () => {
+    pageLoaded = true;
+    scheduleBookLoad();
+  }, { once: true });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelBookLoad();
+      closeChapterMenu();
+      clearAutoHideTimer();
+    } else {
+      refreshReader();
+      scheduleAutoHide();
+    }
+  });
+
+  window.addEventListener('pagehide', event => {
     cancelBookLoad();
-    closeChapterMenu();
+    if (!event.persisted) return;
+    isTextHidden = true;
     clearAutoHideTimer();
-  } else {
-    refreshReader();
-    scheduleAutoHide();
-  }
-});
+    updateDisplay();
+  });
 
-window.addEventListener('pagehide', event => {
-  cancelBookLoad();
-  if (!event.persisted) return;
-  isTextHidden = true;
-  clearAutoHideTimer();
-  updateDisplay();
-});
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    isTextHidden = true;
+    clearAutoHideTimer();
+    updateDisplay();
+    readReaderActivation().catch(console.error);
+    readReaderState().catch(console.error);
+  });
 
-window.addEventListener('pageshow', (event) => {
-  if (!event.persisted) return;
-  isTextHidden = true;
-  clearAutoHideTimer();
-  updateDisplay();
   readReaderActivation().catch(console.error);
   readReaderState().catch(console.error);
-});
+}
 
-readReaderActivation().catch(console.error);
-readReaderState().catch(console.error);
+if (isReaderAllowedOn(location.href)) startReader();
